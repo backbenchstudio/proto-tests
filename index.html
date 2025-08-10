@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Camera → Dither (Motion/Brightness) + Recorder</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { --bg:#0b0b0b; --fg:#e8e8e8; --accent:#7bdcff; --muted:#9aa0a6; }
+    html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, Apple Color Emoji, Segoe UI Emoji; }
+    .wrap { display:flex; flex-direction:column; align-items:center; gap:12px; padding:16px; }
+    canvas { width:min(100%, 1100px); height:auto; border-radius:10px; background:#000; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+    video { display:none; }
+    .controls { width:min(100%, 1100px); display:grid; grid-template-columns:1fr auto; gap:10px 14px; align-items:center; }
+    .controls label { font-size:14px; color:var(--fg); opacity:0.95; }
+    .controls input[type="range"] { width:100%; }
+    .row { display:contents; }
+    .bar { width:min(100%, 1100px); display:flex; gap:8px; align-items:center; justify-content:flex-start; flex-wrap:wrap; }
+    button { appearance:none; background:var(--accent); color:#002530; border:0; padding:10px 14px; border-radius:10px; font-weight:700; cursor:pointer; }
+    button.secondary { background:#1f2630; color:#dfe6ee; }
+    button:disabled { opacity:0.5; cursor:not-allowed; }
+    .muted { font-size:12px; color:var(--muted); text-align:left; width:min(100%,1100px); }
+    fieldset { border:1px solid #2a2a2a; border-radius:10px; padding:10px 12px; }
+    legend { padding:0 6px; font-size:12px; opacity:0.9; }
+    a.dl { color:#c9f; text-decoration:none; font-weight:600; }
+    .spacer { flex:1; }
+    .badge { font-size:12px; padding:4px 8px; border-radius:999px; background:#1d2833; color:#cfe9f9; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 style="margin:8px 0 0">Camera → Live Square Dither</h1>
+    <div class="muted">Desktop-ready. Toggle Motion/Brightness. Record clips. Take snapshots.</div>
+
+    <canvas id="out"></canvas>
+    <video id="vid" playsinline muted></video>
+
+    <div class="bar" style="margin-top:6px;">
+      <button id="startBtn">Start camera</button>
+      <button id="pauseBtn" disabled class="secondary">Pause</button>
+      <button id="snapBtn" disabled class="secondary">Snapshot</button>
+      <button id="recBtn" disabled>● Start recording</button>
+      <span id="recBadge" class="badge" style="display:none;">REC 00:00</span>
+      <span class="spacer"></span>
+      <a id="dlLink" class="dl" style="display:none;" download="dither_recording.webm">Download last recording</a>
+    </div>
+
+    <div class="controls">
+      <div class="row">
+        <label for="cell">Cell size (px): <span id="cellVal">8</span></label>
+        <input id="cell" type="range" min="4" max="32" step="2" value="8">
+      </div>
+
+      <div class="row">
+        <label for="sens">Sensitivity / Contrast: <span id="sensVal">0.6</span></label>
+        <input id="sens" type="range" min="0.1" max="2.0" step="0.05" value="0.6">
+      </div>
+
+      <div class="row" id="fadeRow">
+        <label for="fade">Motion fade (frames): <span id="fadeVal">2</span></label>
+        <input id="fade" type="range" min="0" max="10" step="1" value="2">
+      </div>
+
+      <div class="row">
+        <label for="invert"><input id="invert" type="checkbox"> Invert dither</label>
+        <div></div>
+      </div>
+
+      <div class="row">
+        <label for="mirror"><input id="mirror" type="checkbox" checked> Mirror</label>
+        <div></div>
+      </div>
+
+      <div class="row">
+        <fieldset style="grid-column:1 / -1;">
+          <legend>Source & Matrix</legend>
+          <label><input type="radio" name="mode" value="motion" checked> Motion</label>
+          <label style="margin-left:12px;"><input type="radio" name="mode" value="brightness"> Brightness</label>
+          <label style="margin-left:24px;"><input type="radio" name="matrix" value="4" checked> 4×4 Bayer</label>
+          <label style="margin-left:12px;"><input type="radio" name="matrix" value="8"> 8×8 Bayer</label>
+        </fieldset>
+      </div>
+    </div>
+
+    <div class="muted">Tip: Larger cell size = chunkier pixels. Increase sensitivity if motion looks faint. Recording uses the canvas stream (WebM most browsers).</div>
+  </div>
+
+  <script>
+    const video = document.getElementById('vid');
+    const canvas = document.getElementById('out');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    const cellEl = document.getElementById('cell');
+    const sensEl = document.getElementById('sens');
+    const fadeEl = document.getElementById('fade');
+    const invertEl = document.getElementById('invert');
+    const mirrorEl = document.getElementById('mirror');
+    const startBtn = document.getElementById('startBtn');
+    const pauseBtn = document.getElementById('pauseBtn');
+    const snapBtn = document.getElementById('snapBtn');
+    const recBtn = document.getElementById('recBtn');
+    const dlLink = document.getElementById('dlLink');
+    const recBadge = document.getElementById('recBadge');
+
+    const cellVal = document.getElementById('cellVal');
+    const sensVal = document.getElementById('sensVal');
+    const fadeVal = document.getElementById('fadeVal');
+    const fadeRow = document.getElementById('fadeRow');
+
+    const modeInputs = Array.from(document.querySelectorAll('input[name="mode"]'));
+    const matrixInputs = Array.from(document.querySelectorAll('input[name="matrix"]'));
+
+    let running = false;
+    let raf = null;
+    let work, wctx, prev, pctx;
+    let motionEnergy;
+    let mediaRecorder = null;
+    let recChunks = [];
+    let recTimer = null;
+    let recStartTime = 0;
+
+    const bayer4 = [
+      [ 0,  8,  2, 10],
+      [12,  4, 14,  6],
+      [ 3, 11,  1,  9],
+      [15,  7, 13,  5],
+    ];
+    const bayer8 = [
+      [ 0,32, 8,40, 2,34,10,42],
+      [48,16,56,24,50,18,58,26],
+      [12,44, 4,36,14,46, 6,38],
+      [60,28,52,20,62,30,54,22],
+      [ 3,35,11,43, 1,33, 9,41],
+      [51,19,59,27,49,17,57,25],
+      [15,47, 7,39,13,45, 5,37],
+      [63,31,55,23,61,29,53,21],
+    ];
+    function currentMatrix() { return matrixInputs.find(i => i.checked).value === '8' ? bayer8 : bayer4; }
+    function currentMode() { return modeInputs.find(i => i.checked).value; }
+
+    function updateLabels() {
+      cellVal.textContent = cellEl.value;
+      sensVal.textContent = (+sensEl.value).toFixed(2);
+      fadeVal.textContent = fadeEl.value;
+    }
+    [cellEl, sensEl, fadeEl].forEach(el => el.addEventListener('input', updateLabels));
+    modeInputs.forEach(i => i.addEventListener('change', () => {
+      const byMotion = currentMode() === 'motion';
+      fadeRow.style.display = byMotion ? '' : 'none';
+    }));
+    updateLabels();
+
+    startBtn.addEventListener('click', async () => {
+      startBtn.disabled = true;
+      try {
+        await start();
+        pauseBtn.disabled = false;
+        snapBtn.disabled = false;
+        recBtn.disabled = false;
+      } catch (e) {
+        console.error(e);
+        alert('Camera failed: ' + e.message);
+        startBtn.disabled = false;
+      }
+    });
+
+    pauseBtn.addEventListener('click', () => {
+      running = !running;
+      pauseBtn.textContent = running ? 'Pause' : 'Resume';
+      if (running) tick();
+      else cancelAnimationFrame(raf);
+    });
+
+    snapBtn.addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.download = 'dither_snapshot.png';
+      a.href = canvas.toDataURL('image/png');
+      a.click();
+    });
+
+    recBtn.addEventListener('click', () => {
+      if (!mediaRecorder || mediaRecorder.state === 'inactive') startRecording();
+      else if (mediaRecorder.state === 'recording') stopRecording();
+    });
+
+    function startRecording() {
+      const stream = canvas.captureStream(30);
+      try { mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp9' }); }
+      catch { mediaRecorder = new MediaRecorder(stream); }
+      recChunks = [];
+      mediaRecorder.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+      mediaRecorder.onstop = () => {
+        const blob = new Blob(recChunks, { type: 'video/webm' });
+        dlLink.href = URL.createObjectURL(blob);
+        dlLink.style.display = '';
+        dlLink.textContent = 'Download last recording';
+      };
+      mediaRecorder.start();
+      recStartTime = Date.now();
+      recBadge.style.display = '';
+      recBtn.textContent = '■ Stop recording';
+      recTimer = setInterval(updateRecBadge, 200);
+    }
+    function stopRecording() {
+      if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
+      clearInterval(recTimer);
+      recBadge.style.display = 'none';
+      recBtn.textContent = '● Start recording';
+    }
+    function updateRecBadge() {
+      const s = Math.floor((Date.now() - recStartTime) / 1000);
+      const mm = String(Math.floor(s / 60)).padStart(2,'0');
+      const ss = String(s % 60).padStart(2,'0');
+      recBadge.textContent = `REC ${mm}:${ss}`;
+    }
+
+    async function start() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      video.setAttribute('playsinline', 'true');
+      fitToVideo();
+      initBuffers();
+      running = true;
+      tick();
+    }
+
+    function fitToVideo() {
+      const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      canvas.width = Math.round(vw * dpr);
+      canvas.height = Math.round(vh * dpr);
+    }
+
+    function initBuffers() {
+      work = document.createElement('canvas');
+      work.width = canvas.width; work.height = canvas.height;
+      wctx = work.getContext('2d', { willReadFrequently: true });
+
+      prev = document.createElement('canvas');
+      prev.width = canvas.width; prev.height = canvas.height;
+      pctx = prev.getContext('2d', { willReadFrequently: true });
+
+      const cell = +cellEl.value;
+      const cols = Math.ceil(canvas.width / cell);
+      const rows = Math.ceil(canvas.height / cell);
+      motionEnergy = new Float32Array(cols * rows);
+      motionEnergy.fill(0);
+    }
+
+    window.addEventListener('resize', () => {
+      if (!video.videoWidth) return;
+      const oldW = canvas.width, oldH = canvas.height;
+      fitToVideo();
+      if (canvas.width !== oldW || canvas.height !== oldH) initBuffers();
+    });
+
+    function tick() {
+      raf = requestAnimationFrame(tick);
+      if (video.readyState < 2) return;
+      const w = canvas.width, h = canvas.height;
+
+      wctx.save();
+      if (mirrorEl.checked) { wctx.translate(w, 0); wctx.scale(-1, 1); }
+      wctx.drawImage(video, 0, 0, w, h);
+      wctx.restore();
+
+      const curr = wctx.getImageData(0, 0, w, h);
+      const prevData = pctx.getImageData(0, 0, w, h);
+
+      const sens = +sensEl.value;
+      const fadeFrames = +fadeEl.value;
+      const data = curr.data, pdata = prevData.data;
+
+      const cell = +cellEl.value;
+      const cols = Math.ceil(w / cell);
+      const rows = Math.ceil(h / cell);
+
+      const accum = new Float32Array(cols * rows);
+      const counts = new Uint32Array(cols * rows);
+
+      const byMotion = currentMode() === 'motion';
+
+      for (let y = 0; y < h; y++) {
+        const rowOff = y * w * 4;
+        const cy = (y / cell) | 0;
+        const rowBase = cy * cols;
+        for (let x = 0; x < w; x++) {
+          const i = rowOff + x * 4;
+          const r = data[i], g = data[i+1], b = data[i+2];
+          const pr = pdata[i], pg = pdata[i+1], pb = pdata[i+2];
+          const l  = 0.2126*r + 0.7152*g + 0.0722*b;
+          let val;
+          if (byMotion) {
+            const pl = 0.2126*pr + 0.7152*pg + 0.0722*pb;
+            val = Math.abs(l - pl);
+          } else {
+            val = l;
+          }
+          const cx = (x / cell) | 0;
+          const idx = rowBase + cx;
+          accum[idx] += val;
+          counts[idx]++;
+        }
+      }
+
+      const inv = invertEl.checked ? -1 : 1;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#fff';
+
+      const M = currentMatrix();
+      for (let ry = 0; ry < rows; ry++) {
+        for (let cx = 0; cx < cols; cx++) {
+          const idx = ry * cols + cx;
+          const avg = counts[idx] ? (accum[idx] / counts[idx]) : 0;
+
+          let v;
+          if (byMotion) {
+            v = Math.min(1, (avg / (128 / sens)));
+            if (fadeFrames > 0) {
+              const prevV = motionEnergy[idx];
+              v = Math.max(v, prevV * (fadeFrames / (fadeFrames + 1)));
+            }
+            motionEnergy[idx] = v;
+          } else {
+            const c = Math.max(0, Math.min(1, (avg / 255)));
+            const k = sens;
+            v = Math.max(0, Math.min(1, 0.5 + (c - 0.5) * k));
+          }
+
+          const level = inv === 1 ? v : (1 - v);
+          drawBayerCell(ctx, cx*cell, ry*cell, cell, level, M);
+        }
+      }
+
+      pctx.putImageData(curr, 0, 0);
+    }
+
+    function drawBayerCell(ctx, x, y, size, level, matrix) {
+      const n = matrix.length;
+      const step = size / n;
+      const denom = n*n;
+      for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+          const t = (matrix[j][i] + 0.5) / denom;
+          if (level >= t) {
+            ctx.fillRect(Math.floor(x + i*step), Math.floor(y + j*step),
+                         Math.ceil(step), Math.ceil(step));
+          }
+        }
+      }
+    }
+  </script>
+</body>
+</html>
